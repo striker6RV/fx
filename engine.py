@@ -1,13 +1,13 @@
-import os,json,time,urllib.request,datetime,math,statistics,threading
+import os,json,time,urllib.request,datetime,math,statistics,threading,csv,io,hmac,base64,calendar,urllib.parse
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 frames={'30m':'M30','1H':'H1','2H':'H2','4H':'H4'}
 lock=threading.Lock(); snapshot=None; error='Waiting for provider'; history=[]; seen=set()
-def candles(gran):
+def candles(gran,count=500):
     host='api-fxpractice.oanda.com' if os.getenv('OANDA_ENV','practice')=='practice' else 'api-fxtrade.oanda.com'
-    req=urllib.request.Request(f'https://{host}/v3/instruments/AUD_USD/candles?price=M&granularity={gran}&count=500',headers={'Authorization':'Bearer '+os.environ['OANDA_TOKEN']})
+    req=urllib.request.Request(f'https://{host}/v3/instruments/AUD_USD/candles?price=M&granularity={gran}&count={count}',headers={'Authorization':'Bearer '+os.environ['OANDA_TOKEN']})
     with urllib.request.urlopen(req,timeout=12) as r: data=json.load(r)
     return [dict(t=int(datetime.datetime.fromisoformat(x['time'][:26]+'+00:00').timestamp()*1000),complete=x['complete'],**{k:float(v) for k,v in x['mid'].items()}) for x in data['candles']]
-def calc(cs,minutes):
+def calc(cs,minutes,lookback=4):
     closes=[]; rs=[]; raw=[]; ks=[]; mids=[]; fs=[]; ranges=[]; ag=al=atr=None; fi=f=0; e50=e200=None; last=[[None]*3 for _ in range(2)]; prev=[False,False]; stamps=[None,None]; out=[]; events=[]
     for i,c in enumerate(cs):
         p=c['c']; old=closes[-1] if closes else p; closes.append(p); mids.append((c['h']+c['l'])/2); tr=max(c['h']-c['l'],abs(c['h']-old),abs(c['l']-old)); ranges.append(tr)
@@ -29,27 +29,115 @@ def calc(cs,minutes):
         for j in range(2):
             for z in range(3):
                 if hits[j][z]: last[j][z]=i
-            v=i>=40 and all(x is not None and i-x<=4 for x in last[j]); setup.append(v); new.append(v and not prev[j]); prev[j]=v
+            v=i>=40 and all(x is not None and i-x<=lookback for x in last[j]); setup.append(v); new.append(v and not prev[j]); prev[j]=v
             if new[j] and c['complete']:
                 stamps[j]=c['t']+minutes*60000; events.append(dict(time=stamps[j],side=['BUY','SELL'][j],price=p))
         out.append(dict(**c,k=k,d=d,fisher=f,trigger=trigger,upper=upper,lower=lower,basis=basis,setup=setup,new=new,lastBuy=stamps[0],lastSell=stamps[1],atrPips=atr*10000 if atr else None,trendUp=e50>e200,trendDown=e50<e200,reversalBuy=f>trigger and lower is not None and p>lower,reversalSell=f<trigger and upper is not None and p<upper))
     return out,events
 
+# Historical replay only; never sends orders. Rolling reference portfolio.
+replay_cache=None; replay_at=0
+def strategy_replay(events,bars):
+    balance=3000.; pos=None; rows=[]; i=0; day=None; day_start=balance; pip=.0001; half=pip
+    events=sorted(events,key=lambda e:e['time']); bars=sorted((b for b in bars if b['complete']),key=lambda b:b['t'])
+    def finish(px,t,reason):
+        nonlocal balance,pos
+        r=pos['row']; mid=px+pos['side']*half; pnl=pos['side']*(px-pos['entry'])*pos['units']/mid; balance+=pnl
+        r.update(status='Closed',exit=px,exitTime=t,reason=reason,pnl=round(pnl,2),pips=round(pos['side']*(px-pos['entry'])/pip,1),balance=round(balance,2)); pos=None
+    for b in bars:
+        t=b['t']; local=datetime.datetime.fromtimestamp(t/1000,datetime.timezone(datetime.timedelta(hours=10))); d=local.date()
+        if d!=day: day=d; day_start=balance
+        while i<len(events) and events[i]['time']<=t:
+            e=events[i]; i+=1; r=dict(**e,status='Skipped'); rows.append(r)
+            if t!=e['time']: r['reason']='No exact next candle'; continue
+            if not any(a<=local.hour<z for a,z in ((4,8),(12,16),(20,22))): r['reason']='Outside entry windows'; continue
+            if pos: r['reason']='Position already open'; continue
+            if balance<=.96*day_start: r['reason']='Daily loss limit'; continue
+            if any(x['time']==e['time'] and x['side']!=e['side'] for x in events): r['reason']='Conflicting signal'; continue
+            side=1 if e['side']=='BUY' else -1; entry=b['o']+side*half; units=int(min(balance*30,balance*.02*b['o']/(35*pip))//1000)*1000
+            if units<1000: r['reason']='Insufficient capital'; continue
+            r.update(status='Open',entry=entry,units=units,entryTime=t); pos=dict(row=r,side=side,entry=entry,units=units,t=t,stop=entry-side*35*pip,target=entry+side*70*pip,best=0.)
+        if not pos: continue
+        side=pos['side']; op=b['o']-side*half; worst=(b['l'] if side==1 else b['h'])-side*half; best=(b['h'] if side==1 else b['l'])-side*half
+        if side*(op-pos['stop'])<=0: finish(op,t,'Stop / gap')
+        elif side*(op-pos['target'])>=0: finish(op,t,'Target / gap')
+        elif t-pos['t']>=48*3600000: finish(op,t,'48h timeout')
+        elif side*(worst-pos['stop'])<=0: finish(pos['stop'],t+300000,'Stop / trailing')
+        elif side*(best-pos['target'])>=0: finish(pos['target'],t+300000,'Target')
+        else:
+            pos['best']=max(pos['best'],side*(best-pos['entry'])/pip)
+            if pos['best']>=35: pos['stop']=pos['entry']+side*max(side*(pos['stop']-pos['entry'])/pip,pos['best']-17.5)*pip
+    if pos:
+        px=bars[-1]['c']-pos['side']*half; r=pos['row']; r.update(pnl=round(pos['side']*(px-pos['entry'])*pos['units']/bars[-1]['c'],2),pips=round(pos['side']*(px-pos['entry'])/pip,1),reason='Unrealised at last completed M5')
+    for e in events[i:]: rows.append(dict(**e,status='Pending',reason='Awaiting next completed M5 candle'))
+    return rows
+
+def recent_replay(events):
+    global replay_cache,replay_at
+    if replay_cache is None or time.monotonic()-replay_at>=60:
+        replay_cache=candles('M5',5000); replay_at=time.monotonic()
+    return strategy_replay(events,replay_cache)
+
 def refresh():
     global snapshot,error
     while True:
         try:
-            rows=[]; charts={}; alerts=[]
+            rows=[]; charts={}; alerts=[]; strategy_events=[]
             for tf,gran in frames.items():
-                minutes={'30m':30,'1H':60,'2H':120,'4H':240}[tf]; series,events=calc(candles(gran),minutes); closed=[c for c in series if c['complete']]; a=closed[-1]; b=series[-1]; live=not b['complete']; row=dict(tf=tf,earlyBuy=live and b['new'][0],earlySell=live and b['new'][1],confirmedBuy=a['setup'][0],confirmedSell=a['setup'][1],lastBuy=a['lastBuy'],lastSell=a['lastSell'],atrPips=a['atrPips'],trendUp=a['trendUp'],trendDown=a['trendDown'],reversalBuy=a['reversalBuy'],reversalSell=a['reversalSell'],entryBuy=False,entrySell=False,k=b['k'],d=b['d'],fisher=b['fisher']); rows.append(row); charts[tf]=series[-120:]; alerts.extend(dict(tf=tf,**e) for e in events)
+                minutes={'30m':30,'1H':60,'2H':120,'4H':240}[tf]; raw=candles(gran); series,events=calc(raw,minutes);
+                if tf=='30m': strategy_events=calc([c for c in raw if c['complete']],30,2)[1]
+                closed=[c for c in series if c['complete']]; a=closed[-1]; b=series[-1]; live=not b['complete']; row=dict(tf=tf,earlyBuy=live and b['new'][0],earlySell=live and b['new'][1],confirmedBuy=a['setup'][0],confirmedSell=a['setup'][1],lastBuy=a['lastBuy'],lastSell=a['lastSell'],atrPips=a['atrPips'],trendUp=a['trendUp'],trendDown=a['trendDown'],reversalBuy=a['reversalBuy'],reversalSell=a['reversalSell'],entryBuy=False,entrySell=False,k=b['k'],d=b['d'],fisher=b['fisher']); rows.append(row); charts[tf]=series[-120:]; alerts.extend(dict(tf=tf,**e) for e in events)
             result=dict(updated=int(time.time()*1000),symbol='OANDA AUD/USD midpoint',rows=rows,charts=charts,alerts=sorted(alerts,key=lambda x:x['time'],reverse=True)[:100]);
+            try: result['strategyOutcomes']=recent_replay(strategy_events)
+            except Exception: result['strategyOutcomes']=None
             with lock: snapshot=result; error=''
         except Exception as e:
             with lock: error=type(e).__name__+' — provider unavailable or configuration missing'
         time.sleep(15)
+# Historical export: one calendar month per request, no disk storage.
+export_lock=threading.Lock()
+def export_month(month):
+    start=datetime.datetime.strptime(month,'%Y-%m').replace(tzinfo=datetime.timezone.utc)
+    if start.strftime('%Y-%m')!=month or not '2024-09'<=month<='2026-12': raise ValueError('Month outside permitted range')
+    end=(start.replace(day=28)+datetime.timedelta(days=4)).replace(day=1)
+    start=max(start,datetime.datetime(2024,9,13,tzinfo=datetime.timezone.utc))
+    end=min(end,datetime.datetime(2026,12,13,tzinfo=datetime.timezone.utc),datetime.datetime.now(datetime.timezone.utc))
+    host='api-fxpractice.oanda.com' if os.getenv('OANDA_ENV','practice')=='practice' else 'api-fxtrade.oanda.com'
+    buf=io.StringIO(); writer=csv.writer(buf); writer.writerow(['time_utc','open','high','low','close','volume'])
+    cursor=start
+    while cursor<end:
+        stop=min(cursor+datetime.timedelta(days=14),end)
+        params=urllib.parse.urlencode(dict(price='M',granularity='M5',**{'from':cursor.isoformat(),'to':stop.isoformat()},smooth='false'))
+        req=urllib.request.Request(f'https://{host}/v3/instruments/AUD_USD/candles?'+params,headers={'Authorization':'Bearer '+os.environ['OANDA_TOKEN']})
+        with urllib.request.urlopen(req,timeout=12) as r: data=json.load(r)
+        for c in data['candles']:
+            t=datetime.datetime.fromisoformat(c['time'][:26]+'+00:00')
+            if c['complete'] and cursor<=t<stop: writer.writerow([c['time'],*(c['mid'][k] for k in ('o','h','l','c')),c['volume']])
+        cursor=stop
+    return buf.getvalue().encode()
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.split('?')[0]!='/snapshot': self.send_error(404); return
+        parsed=urllib.parse.urlsplit(self.path)
+        if parsed.path in ('/export','/history.csv'):
+            secret=os.getenv('EXPORT_PASSWORD','')
+            if len(secret)<16: self.send_error(503,'Export disabled: configure EXPORT_PASSWORD (16+ characters)'); return
+            expected='Basic '+base64.b64encode(('fx:'+secret).encode()).decode()
+            if not hmac.compare_digest(self.headers.get('Authorization',''),expected):
+                self.send_response(401); self.send_header('WWW-Authenticate','Basic realm="FX historical export"'); self.send_header('Cache-Control','no-store'); self.end_headers(); return
+            if parsed.path=='/export':
+                months=[f'{y}-{m:02d}' for y in range(2024,2027) for m in range(1,13) if '2024-09'<=f'{y}-{m:02d}'<='2026-12']
+                body=('<!doctype html><meta charset="utf-8"><title>FX history export</title><h1>AUD/USD M5 midpoint CSV</h1><p>Download one month at a time. UTC, completed candles only.</p><ul>'+''.join(f'<li><a href="/history.csv?month={m}">{m}</a></li>' for m in months)+'</ul>').encode()
+                self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body); return
+            month=urllib.parse.parse_qs(parsed.query).get('month',[''])[0]
+            if not export_lock.acquire(blocking=False): self.send_error(429,'One export at a time'); return
+            try:
+                try: body=export_month(month)
+                except ValueError: self.send_error(400,'Invalid month'); return
+                except Exception: self.send_error(502,'Historical provider request failed'); return
+                self.send_response(200); self.send_header('Content-Type','text/csv'); self.send_header('Content-Disposition',f'attachment; filename="AUDUSD_M5_{month}.csv"'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
+            finally: export_lock.release()
+            return
+        if parsed.path!='/snapshot': self.send_error(404); return
         with lock: data=snapshot if not error else {'error':error}
         self.send_response(200 if 'rows' in data else 503); self.send_header('Content-Type','application/json'); self.send_header('Access-Control-Allow-Origin',os.getenv('DASHBOARD_ORIGIN','https://striker6rv.github.io')); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(json.dumps(data,allow_nan=False).encode())
 if __name__=='__main__':
