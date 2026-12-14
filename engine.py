@@ -78,18 +78,89 @@ def recent_replay(events):
         replay_cache=candles('M5',5000); replay_at=time.monotonic()
     return strategy_replay(events,replay_cache)
 
+# StrategyAI: Strategy A research rules. Read-only, no broker orders.
+def strategy_ai_signals(raw):
+    # Same EWMA seed, stochastic window and recursive Fisher as research engine.
+    cs=[c for c in raw if c['complete']]; chart,_=calc(cs,30,2)
+    rs=[]; rawk=[]; kval=[]; mids=[]; closes=[]; ag=al=None; v=f=0.; prev=[False,False]; hits_history=[]; events=[]
+    for i,c in enumerate(cs):
+        p=c['c']; closes.append(p); mids.append((c['h']+c['l'])/2)
+        if i:
+            delta=p-closes[-2]; g=max(delta,0); l=max(-delta,0)
+            ag=g if ag is None else (13*ag+g)/14; al=l if al is None else (13*al+l)/14
+        r=(100-100/(1+ag/al) if al else (100. if ag else None)) if i>=14 else None
+        rs.append(r); w=rs[-14:]; k0=None
+        if len(w)==14 and all(x is not None for x in w) and max(w)>min(w): k0=100*(r-min(w))/(max(w)-min(w))
+        rawk.append(k0); w=rawk[-3:]; k=sum(w)/3 if len(w)==3 and all(x is not None for x in w) else None
+        kval.append(k); w=kval[-3:]; d=sum(w)/3 if len(w)==3 and all(x is not None for x in w) else None
+        lo,hi=min(mids[-9:]),max(mids[-9:]); norm=2*(mids[-1]-lo)/(hi-lo)-1 if hi>lo else 0.; v=max(-.999,min(.999,.33*norm+.67*v)); old=f; f=.5*math.log((1+v)/(1-v))+.5*f
+        upper=chart[i]['upper']; lower=chart[i]['lower']
+        hits=[[d is not None and k<=20 and d<=20,i>0 and min(f,old)<=-1.5,lower is not None and c['l']<=lower],[d is not None and k>=80 and d>=80,max(f,old)>=1.5,upper is not None and c['h']>=upper]]
+        hits_history.append(hits); recent=[[any(x[j][z] for x in hits_history[-3:]) for z in range(3)] for j in range(2)]
+        setup=[all(x) for x in recent]; new=[setup[j] and not prev[j] for j in range(2)]; prev=setup
+        signal=new[1] and not new[0]; chart[i].update(k=k,d=d,fisher=f,trigger=old,setup=[False,setup[1]],new=[False,signal],aiHits=recent[1]);
+        if i>=40 and signal: events.append(dict(time=c['t']+1800000,side='SELL',price=p,tf='30m'))
+        if i<40: chart[i]['new']=[False,False]
+    return chart,events
+
+def strategy_ai_replay(events,bars,signal_start=None):
+    bars=sorted((b for b in bars if b['complete']),key=lambda b:b['t']); rows=[]; balance=3000.; peak=balance; dd=0.; pos=None; i=0; half=.0001; last_exit=None
+    if not bars: raise ValueError('No completed M5 candles')
+    events=sorted(events,key=lambda e:e['time']); first=max(bars[0]['t'],signal_start if signal_start is not None else bars[0]['t']); end=bars[-1]['t']+300000
+    if first>=end: raise ValueError('No overlapping replay coverage')
+    def finish(px,t,reason):
+        nonlocal balance,pos,peak,dd,last_exit
+        pnl=pos['units']*(pos['entry']-px)/px; balance+=pnl; peak=max(peak,balance); dd=max(dd,1-balance/peak); last_exit=t
+        pos['row'].update(status='Closed',exit=px,exitTime=t,reason=reason,pnl=round(pnl,2),pips=round((pos['entry']-px)*10000,1),balance=round(balance,2)); pos=None
+    for b in bars:
+        t=b['t']
+        while i<len(events) and events[i]['time']<=t:
+            e=events[i]; i+=1; r=dict(**e,status='Skipped'); rows.append(r)
+            if e['time']<first: r['reason']='Before replay coverage'; continue
+            if e['time']!=t: r['reason']='No exact M5 entry candle'; continue
+            if pos: r['reason']='Position already open'; continue
+            entry=b['o']-half; units=math.floor(min(balance*.05*entry/.005,balance*30)/1000)*1000
+            if units<1000: r['reason']='Insufficient capital'; continue
+            r.update(status='Open',entry=entry,entryTime=t,units=units,stop=entry+.005,target=entry-.0075,openingBalance=round(balance,2)); pos=dict(row=r,entry=entry,units=units,t=t,stop=entry+.005,target=entry-.0075)
+        if pos:
+            op=b['o']+half; hi=b['h']+half; lo=b['l']+half
+            if op>=pos['stop']: finish(op,t,'Stop / gap')
+            elif op<=pos['target']: finish(pos['target'],t,'Target / gap')
+            elif t-pos['t']>=48*3600000: finish(op,t,'48h timeout')
+            elif hi>=pos['stop']: finish(pos['stop'],t+300000,'Stop')
+            elif lo<=pos['target']: finish(pos['target'],t+300000,'Target')
+    if pos:
+        px=bars[-1]['c']+half; pos['row'].update(pnl=round(pos['units']*(pos['entry']-px)/px,2),pips=round((pos['entry']-px)*10000,1),reason='Unrealised at last completed M5')
+    for e in events[i:]: rows.append(dict(**e,status='Pending',reason='Awaiting completed M5 entry candle'))
+    closed=[r for r in rows if r['status']=='Closed']; wins=sum(r['pnl']>0 for r in closed)
+    return dict(outcomes=rows,balance=round(balance,2),closed=len(closed),wins=wins,drawdown=dd,coverageStart=first,coverageEnd=end,openPosition=pos['row'] if pos else None)
+
+
 def refresh():
     global snapshot,error
     while True:
         try:
-            rows=[]; charts={}; alerts=[]; strategy_events=[]
+            rows=[]; charts={}; alerts=[]; strategy_events=[]; ai_chart=[]; ai_events=[]
             for tf,gran in frames.items():
                 minutes={'30m':30,'1H':60,'2H':120,'4H':240}[tf]; raw=candles(gran); series,events=calc(raw,minutes);
-                if tf=='30m': strategy_events=calc([c for c in raw if c['complete']],30,2)[1]
+                if tf=='30m':
+                    strategy_events=calc([c for c in raw if c['complete']],30,2)[1]
+                    ai_chart,ai_events=strategy_ai_signals(raw)
                 closed=[c for c in series if c['complete']]; a=closed[-1]; b=series[-1]; live=not b['complete']; row=dict(tf=tf,earlyBuy=live and b['new'][0],earlySell=live and b['new'][1],confirmedBuy=a['setup'][0],confirmedSell=a['setup'][1],lastBuy=a['lastBuy'],lastSell=a['lastSell'],atrPips=a['atrPips'],trendUp=a['trendUp'],trendDown=a['trendDown'],reversalBuy=a['reversalBuy'],reversalSell=a['reversalSell'],entryBuy=False,entrySell=False,k=b['k'],d=b['d'],fisher=b['fisher']); rows.append(row); charts[tf]=series[-120:]; alerts.extend(dict(tf=tf,**e) for e in events)
             result=dict(updated=int(time.time()*1000),symbol='OANDA AUD/USD midpoint',rows=rows,charts=charts,alerts=sorted(alerts,key=lambda x:x['time'],reverse=True)[:100]);
-            try: result['strategyOutcomes']=recent_replay(strategy_events)
-            except Exception: result['strategyOutcomes']=None
+            result['strategyAI']=dict(version=1,chart=ai_chart[-120:],signals=ai_events,replay=None)
+            try:
+                result['strategyOutcomes']=recent_replay(strategy_events)
+            except Exception as exc:
+                result['strategyOutcomes']=None
+                print('Original historical replay failed:',type(exc).__name__,flush=True)
+            try:
+                if len(ai_chart)<41: raise ValueError('Insufficient Strategy A warmup')
+                if replay_cache is None or time.monotonic()-replay_at>=120: raise ValueError('M5 replay data unavailable or stale')
+                result['strategyAI']['replay']=strategy_ai_replay(ai_events,replay_cache,ai_chart[40]['t']+1800000)
+            except Exception as exc:
+                result['strategyAI']['replayError']=type(exc).__name__+' — M5 replay unavailable'
+                print('StrategyAI replay failed:',type(exc).__name__,flush=True)
             with lock: snapshot=result; error=''
         except Exception as e:
             with lock: error=type(e).__name__+' — provider unavailable or configuration missing'
