@@ -166,7 +166,7 @@ def strategy_ai_replay(events,bars,signal_start=None):
             if e['time']<first: r['reason']='Before replay coverage'; continue
             if e['time']!=t: r['reason']='No exact M5 entry candle'; continue
             if pos: r['reason']='Position already open'; continue
-            entry=b['o']-half; units=math.floor(min(balance*.05*entry/.005,balance*30)/1000)*1000
+            entry=b['o']-half; units=math.floor(min(balance*ig_check.STRATEGY_AI_RISK*entry/.005,balance*30)/1000)*1000
             if units<1000: r['reason']='Insufficient capital'; continue
             r.update(status='Open',entry=entry,entryTime=t,units=units,stop=entry+.005,target=entry-.0075,openingBalance=round(balance,2)); pos=dict(row=r,entry=entry,units=units,t=t,stop=entry+.005,target=entry-.0075)
         if pos:
@@ -180,7 +180,7 @@ def strategy_ai_replay(events,bars,signal_start=None):
         px=bars[-1]['c']+half; pos['row'].update(pnl=round(pos['units']*(pos['entry']-px)/px,2),pips=round((pos['entry']-px)*10000,1),reason='Unrealised at last completed M5')
     for e in events[i:]: rows.append(dict(**e,status='Pending',reason='Awaiting completed M5 entry candle'))
     closed=[r for r in rows if r['status']=='Closed']; wins=sum(r['pnl']>0 for r in closed)
-    return dict(outcomes=rows,balance=round(balance,2),closed=len(closed),wins=wins,drawdown=dd,coverageStart=first,coverageEnd=end,openPosition=pos['row'] if pos else None)
+    return dict(riskPct=ig_check.STRATEGY_AI_RISK*100,outcomes=rows,balance=round(balance,2),closed=len(closed),wins=wins,drawdown=dd,coverageStart=first,coverageEnd=end,openPosition=pos['row'] if pos else None)
 
 
 # Public headline feeds; deterministic, conservative fundamental context, not a signal.
@@ -270,7 +270,7 @@ def refresh():
                     ai_chart,ai_events=strategy_ai_signals(raw)
                 closed=[c for c in series if c['complete']]; a=closed[-1]; b=series[-1]; live=not b['complete']; row=dict(tf=tf,earlyBuy=live and b['new'][0],earlySell=live and b['new'][1],confirmedBuy=a['setup'][0],confirmedSell=a['setup'][1],lastBuy=a['lastBuy'],lastSell=a['lastSell'],atrPips=a['atrPips'],trendUp=a['trendUp'],trendDown=a['trendDown'],reversalBuy=a['reversalBuy'],reversalSell=a['reversalSell'],entryBuy=False,entrySell=False,k=b['k'],d=b['d'],fisher=b['fisher']); rows.append(row); charts[tf]=series[-120:]; alerts.extend(dict(tf=tf,**e) for e in events)
             result=dict(updated=int(time.time()*1000),symbol='OANDA AUD/USD midpoint',rows=rows,charts=charts,alerts=sorted(alerts,key=lambda x:x['time'],reverse=True)[:100]);
-            result['strategyAI']=dict(version=1,chart=ai_chart[-120:],signals=ai_events,replay=None)
+            result['strategyAI']=dict(version=2,riskPct=ig_check.STRATEGY_AI_RISK*100,chart=ai_chart[-120:],signals=ai_events,replay=None)
             try:
                 bars=replay_bars()
                 result['strategyOutcomes'],result['windowComparison']=compare_windows(strategy_events,bars,ai_chart[40]['t']+1800000)
