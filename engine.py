@@ -1,10 +1,13 @@
+import re,html,email.utils,xml.etree.ElementTree as ET
 import os,json,time,urllib.request,datetime,math,statistics,threading,csv,io,hmac,base64,calendar,urllib.parse
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 frames={'30m':'M30','1H':'H1','2H':'H2','4H':'H4'}
 lock=threading.Lock(); snapshot=None; error='Waiting for provider'; history=[]; seen=set()
-def candles(gran,count=500):
+def candles(gran,count=500,bounds=None):
     host='api-fxpractice.oanda.com' if os.getenv('OANDA_ENV','practice')=='practice' else 'api-fxtrade.oanda.com'
-    req=urllib.request.Request(f'https://{host}/v3/instruments/AUD_USD/candles?price=M&granularity={gran}&count={count}',headers={'Authorization':'Bearer '+os.environ['OANDA_TOKEN']})
+    params=dict(price='M',granularity=gran)
+    params.update(bounds if bounds else dict(count=count))
+    req=urllib.request.Request(f'https://{host}/v3/instruments/AUD_USD/candles?'+urllib.parse.urlencode(params),headers={'Authorization':'Bearer '+os.environ['OANDA_TOKEN']})
     with urllib.request.urlopen(req,timeout=12) as r: data=json.load(r)
     return [dict(t=int(datetime.datetime.fromisoformat(x['time'][:26]+'+00:00').timestamp()*1000),complete=x['complete'],**{k:float(v) for k,v in x['mid'].items()}) for x in data['candles']]
 def calc(cs,minutes,lookback=4):
@@ -37,7 +40,7 @@ def calc(cs,minutes,lookback=4):
 
 # Historical replay only; never sends orders. Rolling reference portfolio.
 replay_cache=None; replay_at=0
-def strategy_replay(events,bars):
+def strategy_replay(events,bars,restrict_windows=True):
     balance=3000.; pos=None; rows=[]; i=0; day=None; day_start=balance; pip=.0001; half=pip
     events=sorted(events,key=lambda e:e['time']); bars=sorted((b for b in bars if b['complete']),key=lambda b:b['t'])
     def finish(px,t,reason):
@@ -50,7 +53,7 @@ def strategy_replay(events,bars):
         while i<len(events) and events[i]['time']<=t:
             e=events[i]; i+=1; r=dict(**e,status='Skipped'); rows.append(r)
             if t!=e['time']: r['reason']='No exact next candle'; continue
-            if not any(a<=local.hour<z for a,z in ((4,8),(12,16),(20,22))): r['reason']='Outside entry windows'; continue
+            if restrict_windows and not any(a<=local.hour<z for a,z in ((4,8),(12,16),(20,22))): r['reason']='Outside entry windows'; continue
             if pos: r['reason']='Position already open'; continue
             if balance<=.96*day_start: r['reason']='Daily loss limit'; continue
             if any(x['time']==e['time'] and x['side']!=e['side'] for x in events): r['reason']='Conflicting signal'; continue
@@ -72,11 +75,54 @@ def strategy_replay(events,bars):
     for e in events[i:]: rows.append(dict(**e,status='Pending',reason='Awaiting next completed M5 candle'))
     return rows
 
-def recent_replay(events):
+# Cache 90 calendar days of M5 candles; initial backfill is paginated.
+HISTORY_DAYS=90
+m30_cache=None; m30_at=0
+def rolling_m30():
+    global m30_cache,m30_at
+    now=time.monotonic()
+    if m30_cache is None or now-m30_at>=60:
+        fresh=candles('M30',5000 if m30_cache is None or now-m30_at>86400 else 100)
+        merged={b['t']:b for b in (m30_cache or [])+fresh}
+        m30_cache=sorted(merged.values(),key=lambda b:b['t'])[-5000:]; m30_at=now
+    return m30_cache
+
+def replay_bars():
     global replay_cache,replay_at
-    if replay_cache is None or time.monotonic()-replay_at>=60:
-        replay_cache=candles('M5',5000); replay_at=time.monotonic()
-    return strategy_replay(events,replay_cache)
+    now=time.monotonic()
+    if replay_cache is None or now-replay_at>=60:
+        end=datetime.datetime.now(datetime.timezone.utc)
+        start=end-datetime.timedelta(days=HISTORY_DAYS)
+        if replay_cache is None or now-replay_at>86400:
+            fresh=[]; cursor=start
+            while cursor<end:
+                stop=min(cursor+datetime.timedelta(days=14),end)
+                fresh.extend(candles('M5',bounds={'from':cursor.isoformat(),'to':stop.isoformat()}))
+                cursor=stop
+            merged={b['t']:b for b in fresh}
+        else:
+            fresh=candles('M5',500)
+            merged={b['t']:b for b in replay_cache+fresh}
+        replay_cache=sorted((b for b in merged.values() if b['t']>=int(start.timestamp()*1000) and b['complete']),key=lambda b:b['t'])
+        replay_at=now
+    if not replay_cache: raise ValueError('No completed M5 candles')
+    return replay_cache
+
+def summarize(rows):
+    closed=[r for r in rows if r['status']=='Closed']
+    pnl=round(sum(r['pnl'] for r in closed),2)
+    balance=closed[-1]['balance'] if closed else 3000.
+    return dict(closed=len(closed),wins=sum(r['pnl']>0 for r in closed),pnl=round(balance-3000,2),balance=balance,skipped=sum(r['status']=='Skipped' for r in rows),outside=sum(r.get('reason')=='Outside entry windows' for r in rows),open=sum(r['status']=='Open' for r in rows))
+
+def compare_windows(events,bars,signal_start):
+    first=max(bars[0]['t'],signal_start)
+    end=bars[-1]['t']+300000
+    if first>=end: raise ValueError('No overlapping history')
+    bars=[b for b in bars if b['t']>=first]
+    events=[e for e in events if first<=e['time']]
+    selected=strategy_replay(events,bars,True)
+    unrestricted=strategy_replay(events,bars,False)
+    return selected,dict(coverageStart=first,coverageEnd=end,restricted=summarize(selected),unrestricted=summarize(unrestricted),outcomes=unrestricted)
 
 # StrategyAI: Strategy A research rules. Read-only, no broker orders.
 def strategy_ai_signals(raw):
@@ -136,13 +182,88 @@ def strategy_ai_replay(events,bars,signal_start=None):
     return dict(outcomes=rows,balance=round(balance,2),closed=len(closed),wins=wins,drawdown=dd,coverageStart=first,coverageEnd=end,openPosition=pos['row'] if pos else None)
 
 
+# Public headline feeds; deterministic, conservative fundamental context, not a signal.
+news_lock=threading.Lock(); news_snapshot=None
+NEWS_FEEDS={
+    'Market news (AU)': 'https://news.google.com/rss/search?q='+urllib.parse.quote('(RBA OR Australia inflation OR Australian jobs OR China stimulus OR iron ore) when:7d')+'&hl=en-AU&gl=AU&ceid=AU:en',
+    'Market news (US)': 'https://news.google.com/rss/search?q='+urllib.parse.quote('(Federal Reserve OR US inflation OR US payrolls OR US jobs OR risk aversion) when:7d')+'&hl=en-US&gl=US&ceid=US:en',
+    'Federal Reserve': 'https://www.federalreserve.gov/feeds/press_monetary.xml',
+    'RBA': 'https://www.rba.gov.au/rss/rss-cb-media-releases.xml'
+}
+# Signs are relative to AUD/USD. Only clear policy/macro wording qualifies.
+RULES=[
+ ('RBA policy',1,r'(?:rba|reserve bank of australia|australian central bank).{0,55}(?:hawkish|rais(?:e|es|ed|ing) (?:interest |cash )?rates?|rate hike|higher for longer)'),
+ ('RBA policy',-1,r'(?:rba|reserve bank of australia|australian central bank).{0,55}(?:dovish|cut(?:s|ting)? (?:interest |cash )?rates?|rate cut)'),
+ ('Fed policy',-1,r'(?:fed(?:eral reserve)?|fomc).{0,55}(?:hawkish|rais(?:e|es|ed|ing) (?:interest )?rates?|rate hike|higher for longer)'),
+ ('Fed policy',1,r'(?:fed(?:eral reserve)?|fomc).{0,55}(?:dovish|cut(?:s|ting)? (?:interest )?rates?|rate cut)'),
+ ('Australia data',1,r'(?:australia(?:n)?|aussie).{0,55}(?:inflation|jobs|employment|gdp).{0,35}(?:beats? (?:forecasts?|expectations)|stronger than expected|above expectations)'),
+ ('Australia data',-1,r'(?:australia(?:n)?|aussie).{0,55}(?:inflation|jobs|employment|gdp).{0,35}(?:misses? (?:forecasts?|expectations)|weaker than expected|below expectations)'),
+ ('US data',-1,r'(?:\bus\b|u\.s\.).{0,55}(?:inflation|jobs|employment|payrolls|gdp).{0,35}(?:beats? (?:forecasts?|expectations)|stronger than expected|above expectations)'),
+ ('US data',1,r'(?:\bus\b|u\.s\.).{0,55}(?:inflation|jobs|employment|payrolls|gdp).{0,35}(?:misses? (?:forecasts?|expectations)|weaker than expected|below expectations)'),
+ ('China demand',1,r'china.{0,45}(?:unveils?|announces?|launches?).{0,30}stimulus'),
+ ('China demand',-1,r'china.{0,50}(?:growth|demand|manufacturing).{0,30}(?:weaker than expected|misses? expectations|below expectations)'),
+ ('Risk sentiment',-1,r'\brisk[- ]off\b|\brisk aversion\b'),
+ ('Risk sentiment',1,r'\brisk[- ]on\b')
+]
+def headline_factors(title):
+    h=title.lower()
+    # Avoid asserting uncertain, speculative or negated changes.
+    if re.search(r'\b(?:could|might|may|might not|not|unlikely|scenario|forecast|predicts?|preview|what if|will|whether|expects?|expected to|bets?|odds)\b|\?',h): return []
+    matches={}
+    for factor,sign,pattern in RULES:
+        if re.search(pattern,h): matches.setdefault(factor,set()).add(sign)
+    return [(k,next(iter(v))) for k,v in matches.items() if len(v)==1]
+
+def fetch_news():
+    now=int(time.time()*1000); items=[]; errors=[]; seen_titles=set()
+    for label,url in NEWS_FEEDS.items():
+        try:
+            req=urllib.request.Request(url,headers={'User-Agent':'FXCommandCentre/8.14 RSS reader'})
+            with urllib.request.urlopen(req,timeout=8) as response: root=ET.fromstring(response.read(2000000))
+            for item in root.findall('.//item')[:60]:
+                title=html.unescape(item.findtext('title','')).strip(); link=item.findtext('link','').strip()
+                if not title or not link.startswith('https://'): continue
+                try: stamp=int(email.utils.parsedate_to_datetime(item.findtext('pubDate','')).timestamp()*1000)
+                except Exception: continue
+                if not now-7*86400000<=stamp<=now+300000: continue
+                key=re.sub(r'[^a-z0-9]','',title.lower())
+                if key in seen_titles: continue
+                seen_titles.add(key)
+                publisher=item.findtext('source') or label
+                relevant= headline_factors(title)
+                items.append(dict(title=title[:350],url=link,source=publisher[:100],time=stamp,factors=[dict(name=k,sign=v) for k,v in relevant]))
+        except Exception: errors.append(label)
+    items.sort(key=lambda x:x['time'],reverse=True)
+    # Latest 48h evidence per factor; opposing reports produce mixed (zero).
+    evidence={}
+    for item in items:
+        if item['time']<now-48*3600000: continue
+        for f in item['factors']:
+            evidence.setdefault(f['name'],{}).setdefault(f['sign'],item)
+    factors=[]
+    for name,signs in evidence.items():
+        sign=next(iter(signs)) if len(signs)==1 else 0
+        factors.append(dict(name=name,sign=sign,evidence=[dict(title=x['title'],source=x['source'],time=x['time'],url=x['url']) for x in signs.values()]))
+    score=sum(f['sign'] for f in factors)
+    bias='Insufficient evidence' if len(factors)<2 else 'Bullish' if score>=2 else 'Bearish' if score<=-2 else 'Mixed / neutral'
+    return dict(updated=now,bias=bias,score=score,factors=factors,items=items[:20],errors=errors)
+
+def news_loop():
+    global news_snapshot
+    while True:
+        try:
+            result=fetch_news()
+            with news_lock: news_snapshot=result
+        except Exception: pass
+        time.sleep(900)
+
 def refresh():
     global snapshot,error
     while True:
         try:
             rows=[]; charts={}; alerts=[]; strategy_events=[]; ai_chart=[]; ai_events=[]
             for tf,gran in frames.items():
-                minutes={'30m':30,'1H':60,'2H':120,'4H':240}[tf]; raw=candles(gran); series,events=calc(raw,minutes);
+                minutes={'30m':30,'1H':60,'2H':120,'4H':240}[tf]; raw=rolling_m30() if tf=='30m' else candles(gran); series,events=calc(raw,minutes);
                 if tf=='30m':
                     strategy_events=calc([c for c in raw if c['complete']],30,2)[1]
                     ai_chart,ai_events=strategy_ai_signals(raw)
@@ -150,14 +271,15 @@ def refresh():
             result=dict(updated=int(time.time()*1000),symbol='OANDA AUD/USD midpoint',rows=rows,charts=charts,alerts=sorted(alerts,key=lambda x:x['time'],reverse=True)[:100]);
             result['strategyAI']=dict(version=1,chart=ai_chart[-120:],signals=ai_events,replay=None)
             try:
-                result['strategyOutcomes']=recent_replay(strategy_events)
+                bars=replay_bars()
+                result['strategyOutcomes'],result['windowComparison']=compare_windows(strategy_events,bars,ai_chart[40]['t']+1800000)
             except Exception as exc:
                 result['strategyOutcomes']=None
                 print('Original historical replay failed:',type(exc).__name__,flush=True)
             try:
                 if len(ai_chart)<41: raise ValueError('Insufficient Strategy A warmup')
                 if replay_cache is None or time.monotonic()-replay_at>=120: raise ValueError('M5 replay data unavailable or stale')
-                result['strategyAI']['replay']=strategy_ai_replay(ai_events,replay_cache,ai_chart[40]['t']+1800000)
+                result['strategyAI']['replay']=strategy_ai_replay([e for e in ai_events if e['time']>=max(replay_cache[0]['t'],ai_chart[40]['t']+1800000)],replay_cache,ai_chart[40]['t']+1800000)
             except Exception as exc:
                 result['strategyAI']['replayError']=type(exc).__name__+' — M5 replay unavailable'
                 print('StrategyAI replay failed:',type(exc).__name__,flush=True)
@@ -209,7 +331,8 @@ class Handler(BaseHTTPRequestHandler):
             finally: export_lock.release()
             return
         if parsed.path!='/snapshot': self.send_error(404); return
-        with lock: data=snapshot if not error else {'error':error}
+        with lock: data=dict(snapshot) if snapshot and not error else {'error':error}
+        with news_lock: data['fundamentals']=news_snapshot
         self.send_response(200 if 'rows' in data else 503); self.send_header('Content-Type','application/json'); self.send_header('Access-Control-Allow-Origin',os.getenv('DASHBOARD_ORIGIN','https://striker6rv.github.io')); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(json.dumps(data,allow_nan=False).encode())
 if __name__=='__main__':
-    threading.Thread(target=refresh,daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
+    threading.Thread(target=news_loop,daemon=True).start(); threading.Thread(target=refresh,daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
