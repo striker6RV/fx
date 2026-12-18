@@ -1,3 +1,4 @@
+import ig_check
 import re,html,email.utils,xml.etree.ElementTree as ET
 import os,json,time,urllib.request,datetime,math,statistics,threading,csv,io,hmac,base64,calendar,urllib.parse
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -311,6 +312,12 @@ def export_month(month):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed=urllib.parse.urlsplit(self.path)
+        if parsed.path=='/ig/check':
+            with lock:
+                events=(snapshot or {}).get('strategyAI',{}).get('signals',[])
+                signal=events[-1] if events else None
+            ig_check.serve(self,signal)
+            return
         if parsed.path in ('/export','/history.csv'):
             secret=os.getenv('EXPORT_PASSWORD','')
             if len(secret)<16: self.send_error(503,'Export disabled: configure EXPORT_PASSWORD (16+ characters)'); return
